@@ -5,12 +5,14 @@
     getCompressionPlugins,
     setPluginQuality,
     scanCompressibleFiles,
+    cancelCompressScan,
     compressFilesInPlace,
     getSkipCacheInfo,
     clearSkipCache,
     getConfig,
     type CompressionPlugin,
     type CompressibleFile,
+    type CompressScanProgress,
     type RejectedFile,
     type InPlaceCompressionResult,
   } from "$lib/api";
@@ -53,6 +55,8 @@
     rejectedFiles: RejectedFile[];
     selectedFiles: string[];
     currentStep: Step;
+    // Optional: caches written before scans could be cancelled lack it
+    scanCancelled?: boolean;
   }
   interface CompressProgressCache {
     compressedResults: InPlaceCompressionResult[];
@@ -78,6 +82,9 @@
   let availablePlugins = $state<CompressionPlugin[]>([]);
   let activePlugins = $state<Set<string>>(new Set());
   let scanning = $state(false);
+  let scanProgress = $state<CompressScanProgress | null>(null);
+  let cancellingScan = $state(false);
+  let scanCancelled = $state(cachedScan?.scanCancelled ?? false);
   let compressibleFiles = $state<CompressibleFile[]>(cachedScan?.compressibleFiles ?? []);
   let rejectedFiles = $state<RejectedFile[]>(cachedScan?.rejectedFiles ?? []);
   let selectedFiles = $state<Set<string>>(new Set(cachedScan?.selectedFiles ?? []));
@@ -106,6 +113,7 @@
       rejectedFiles,
       selectedFiles: Array.from(selectedFiles),
       currentStep,
+      scanCancelled,
     });
   });
 
@@ -280,6 +288,9 @@
       return;
     }
     scanning = true;
+    scanProgress = null;
+    cancellingScan = false;
+    scanCancelled = false;
     appState.setBusy(true);
     $appState.error = null;
     compressibleFiles = [];
@@ -289,16 +300,33 @@
       const result = await scanCompressibleFiles(
         $appState.scanPaths,
         getActivePlugins(),
-        $appState.filterConfig
+        $appState.filterConfig,
+        (progress) => { scanProgress = progress; }
       );
       compressibleFiles = result.compressible;
       rejectedFiles = result.rejected;
       selectedFiles = new Set(result.compressible.map(f => f.path));
+      scanCancelled = result.cancelled;
     } catch (err) {
-      $appState.error = err instanceof Error ? err.message : "Failed to scan files";
+      $appState.error = err instanceof Error ? err.message : typeof err === "string" ? err : "Failed to scan files";
     } finally {
       scanning = false;
+      scanProgress = null;
+      cancellingScan = false;
       appState.setBusy(false);
+    }
+  }
+
+  async function handleCancelScan() {
+    if (!scanning || cancellingScan) return;
+    // Stays set until the scan returns: the backend finishes the file it is
+    // checking before it stops
+    cancellingScan = true;
+    try {
+      await cancelCompressScan();
+    } catch (err) {
+      cancellingScan = false;
+      $appState.error = err instanceof Error ? err.message : "Failed to cancel the scan";
     }
   }
 
@@ -438,6 +466,7 @@
     compressibleFiles = [];
     rejectedFiles = [];
     selectedFiles.clear();
+    scanCancelled = false;
     processedCount = 0;
     totalToProcess = 0;
     currentlyProcessing = [];
@@ -502,8 +531,12 @@
             {rejectedFiles}
             {selectedFiles}
             {scanning}
+            {scanProgress}
+            {cancellingScan}
+            {scanCancelled}
             scanPaths={$appState.scanPaths}
             onScan={handleScan}
+            onCancelScan={handleCancelScan}
             onToggleFile={toggleFileSelection}
             onToggleAll={toggleAllFiles}
             onNext={goToConfirm}

@@ -12,7 +12,9 @@ import {
   getCompressionPlugins,
   setPluginQuality,
   scanCompressibleFiles,
+  cancelCompressScan,
   compressFilesInPlace,
+  type CompressScanProgress,
   getSkipCacheInfo,
   clearSkipCache,
   getConfig,
@@ -21,6 +23,7 @@ import {
   detectTools,
 } from './index';
 import { resetMockConfig, defaultConfig } from '../../mock/config';
+import { mockCompressScanTiming, mockScanStepMs } from '../../mock/compressScan';
 
 // Mock Tauri API
 vi.mock('@tauri-apps/api/core', () => ({
@@ -36,6 +39,9 @@ describe('API Layer', () => {
       await clearSkipCache();
       // The mock config persists to localStorage; reset it too
       resetMockConfig();
+      // The compress scan mock delays each step to keep its progress bar
+      // visible in web mode; tests don't need to wait for it
+      mockCompressScanTiming.stepMs = 0;
     });
 
     it('scanDirectory returns mock data in web mode', async () => {
@@ -253,6 +259,113 @@ describe('API Layer', () => {
       expect(result.rejected[0].rejection_reasons[0]).toHaveProperty('reason');
     });
 
+    describe('compressible-files scan progress and cancellation', () => {
+      it('reports discovery then inspection progress and completes', async () => {
+        const updates: CompressScanProgress[] = [];
+        const result = await scanCompressibleFiles(['/test/path'], ['WebP Converter'], undefined, p =>
+          updates.push(p)
+        );
+
+        expect(result.cancelled).toBe(false);
+        const firstInspect = updates.findIndex(p => p.phase === 'inspecting');
+        expect(firstInspect).toBeGreaterThan(0);
+
+        // Discovering: a growing count, total unknown
+        const discovering = updates.slice(0, firstInspect);
+        expect(discovering.every(p => p.phase === 'discovering')).toBe(true);
+        const found = discovering.map(p => (p.phase === 'discovering' ? p.files_found : -1));
+        expect(found).toEqual([...found].sort((a, b) => a - b));
+        expect(found[found.length - 1]).toBeGreaterThan(0);
+
+        // Inspecting: 0..total, one update per candidate plus a final one
+        const inspecting = updates.slice(firstInspect);
+        expect(inspecting.every(p => p.phase === 'inspecting')).toBe(true);
+        const total = result.compressible.length + result.rejected.length;
+        expect(inspecting.map(p => (p.phase === 'inspecting' ? p.checked : -1))).toEqual(
+          Array.from({ length: total + 1 }, (_, i) => i)
+        );
+        expect(inspecting.every(p => p.phase === 'inspecting' && p.total === total)).toBe(true);
+        expect(updates.every(p => p.current_path.length > 0)).toBe(true);
+      });
+
+      it('works without a progress callback', async () => {
+        const result = await scanCompressibleFiles(['/test/path'], ['WebP Converter']);
+        expect(result.cancelled).toBe(false);
+        expect(result.compressible.length).toBeGreaterThan(0);
+      });
+
+      it('cancelling while discovering returns no results', async () => {
+        const updates: CompressScanProgress[] = [];
+        const result = await scanCompressibleFiles(['/test/path'], ['WebP Converter'], undefined, p => {
+          updates.push(p);
+          if (p.phase === 'discovering' && updates.length === 2) {
+            void cancelCompressScan();
+          }
+        });
+
+        expect(result).toEqual({ compressible: [], rejected: [], cancelled: true });
+        expect(updates).toHaveLength(2);
+        expect(updates.some(p => p.phase === 'inspecting')).toBe(false);
+      });
+
+      it('cancelling while inspecting returns the files checked so far', async () => {
+        const full = await scanCompressibleFiles(['/test/path'], ['WebP Converter']);
+
+        const updates: CompressScanProgress[] = [];
+        const result = await scanCompressibleFiles(['/test/path'], ['WebP Converter'], undefined, p => {
+          updates.push(p);
+          if (p.phase === 'inspecting' && p.checked === 2) {
+            void cancelCompressScan();
+          }
+        });
+
+        expect(result.cancelled).toBe(true);
+        // The file being checked when the cancel arrived still finishes
+        expect(result.compressible.length + result.rejected.length).toBe(3);
+        expect(result.compressible).toEqual(full.compressible.slice(0, 3));
+        const last = updates[updates.length - 1];
+        expect(last).toMatchObject({ phase: 'inspecting', checked: 2 });
+      });
+
+      it('cancelling with no scan running does not affect later scans', async () => {
+        await expect(cancelCompressScan()).resolves.toBeUndefined();
+        const result = await scanCompressibleFiles(['/test/path'], ['WebP Converter']);
+        expect(result.cancelled).toBe(false);
+        expect(result.compressible.length).toBeGreaterThan(0);
+      });
+
+      it('one cancel stops every scan in progress', async () => {
+        const scans = [
+          scanCompressibleFiles(['/a'], ['WebP Converter']),
+          scanCompressibleFiles(['/b'], ['WebP Converter']),
+        ];
+        await cancelCompressScan();
+        const results = await Promise.all(scans);
+        expect(results.every(r => r.cancelled)).toBe(true);
+      });
+
+      it('empty-dir scans report no progress', async () => {
+        const onProgress = vi.fn();
+        const result = await scanCompressibleFiles(['/data/empty-dir'], ['WebP Converter'], undefined, onProgress);
+        expect(result).toEqual({ compressible: [], rejected: [], cancelled: false });
+        expect(onProgress).not.toHaveBeenCalled();
+      });
+
+      it('unknown plugins reject before any progress', async () => {
+        const onProgress = vi.fn();
+        await expect(
+          scanCompressibleFiles(['/test/path'], ['No Such Plugin'], undefined, onProgress)
+        ).rejects.toBe('Active plugin not found: No Such Plugin');
+        expect(onProgress).not.toHaveBeenCalled();
+      });
+
+      it('"slow-disk" paths make every mock step 10x slower (to demo Cancel)', () => {
+        mockCompressScanTiming.stepMs = 40;
+        expect(mockScanStepMs(['/photos'])).toBe(40);
+        expect(mockScanStepMs(['/photos', '/mnt/slow-disk/comics'])).toBe(400);
+      });
+    });
+
     it('compressFilesInPlace returns compressed status with backup in web mode', async () => {
       const results = await compressFilesInPlace(['/photos/a.png'], ['WebP Converter']);
 
@@ -446,7 +559,7 @@ describe('API Layer', () => {
       expect(broken).toEqual([]);
       expect(stats.total_files).toBe(0);
       expect(stats.total_size).toBe(0);
-      expect(compressible).toEqual({ compressible: [], rejected: [] });
+      expect(compressible).toEqual({ compressible: [], rejected: [], cancelled: false });
     });
 
     describe('excludePaths filter', () => {

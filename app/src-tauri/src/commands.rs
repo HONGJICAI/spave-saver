@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use space_saver_core::hash_cache::HashCache;
@@ -11,6 +13,7 @@ use space_saver_service::api::{
 };
 use space_saver_service::ServiceApi;
 use space_saver_service::{DeleteMode, DeleteResult, FileOperations, FixExtensionResult};
+use tauri::ipc::Channel;
 
 /// Remembers files a plugin already failed to shrink at a given quality so
 /// scans can exclude them. Keyed by (path, plugin, quality), guarded by a
@@ -261,15 +264,125 @@ pub fn seed_plugin_quality_from_config() {
     }
 }
 
-/// Scan paths and find compressible files with estimates
+/// Progress of a compressible-files scan, streamed to the frontend over a
+/// Channel while `scan_compressible_files` runs. Serialized with a `phase`
+/// tag, e.g. `{"phase":"inspecting","checked":3,"total":8,"current_path":".."}`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum CompressScanProgress {
+    /// Walking the scan paths. The total is not known until the walk ends,
+    /// so only a running count can be shown.
+    Discovering {
+        files_found: u64,
+        current_path: String,
+    },
+    /// Asking the active plugins about each candidate file (the files left
+    /// after the extension filter). `checked` of `total` are done;
+    /// `current_path` is the one being checked (the last one once done).
+    Inspecting {
+        checked: u64,
+        total: u64,
+        current_path: String,
+    },
+}
+
+/// Bumped by `cancel_compress_scan`. A scan remembers the generation it
+/// started under and stops as soon as it changes, so a cancel stops every
+/// scan in flight without affecting scans started after it.
+static COMPRESS_SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum gap between two progress messages sent to the frontend. Scans
+/// visit tens of thousands of files; one IPC message per file would flood
+/// the webview for no visible gain.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Rate-limits progress updates: forwards the first one, every phase change,
+/// the final inspecting update (checked == total), and otherwise at most one
+/// update per `interval`.
+struct ProgressThrottle<F: FnMut(CompressScanProgress)> {
+    send: F,
+    interval: Duration,
+    last_sent: Option<(Instant, std::mem::Discriminant<CompressScanProgress>)>,
+}
+
+impl<F: FnMut(CompressScanProgress)> ProgressThrottle<F> {
+    fn new(interval: Duration, send: F) -> Self {
+        Self {
+            send,
+            interval,
+            last_sent: None,
+        }
+    }
+
+    fn report(&mut self, progress: CompressScanProgress) {
+        let now = Instant::now();
+        let phase = std::mem::discriminant(&progress);
+        let is_final = matches!(
+            progress,
+            CompressScanProgress::Inspecting { checked, total, .. } if checked == total
+        );
+        let due = match self.last_sent {
+            None => true,
+            Some((at, last_phase)) => {
+                last_phase != phase || is_final || now.duration_since(at) >= self.interval
+            }
+        };
+        if due {
+            self.last_sent = Some((now, phase));
+            (self.send)(progress);
+        }
+    }
+}
+
+/// Stop every compressible-files scan in progress. A stopped scan returns
+/// the files it had finished checking, with `cancelled: true`. A no-op when
+/// no scan is running; scans started afterwards are unaffected.
+#[tauri::command]
+pub async fn cancel_compress_scan() -> Result<(), String> {
+    COMPRESS_SCAN_GENERATION.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Scan paths and find compressible files with estimates. Progress is
+/// streamed over `on_progress` (see `CompressScanProgress`); the scan can be
+/// stopped with `cancel_compress_scan`, in which case the result holds the
+/// files checked so far and `cancelled` is true.
 #[tauri::command]
 pub async fn scan_compressible_files(
     paths: Vec<String>,
     active_plugins: Vec<String>,
     filter: Option<FilterConfig>,
+    on_progress: Channel<CompressScanProgress>,
 ) -> Result<serde_json::Value, String> {
-    use space_saver_core::{scanner::DefaultFileScanner, FileScanner};
-    use std::path::PathBuf;
+    let generation = COMPRESS_SCAN_GENERATION.load(Ordering::SeqCst);
+    // Walking the disk and opening archives blocks; keep it off the async
+    // workers so other commands (cancel included) stay responsive
+    tokio::task::spawn_blocking(move || {
+        let is_cancelled = || COMPRESS_SCAN_GENERATION.load(Ordering::SeqCst) != generation;
+        let mut throttle = ProgressThrottle::new(PROGRESS_INTERVAL, |progress| {
+            // A closed channel (window gone) must not fail the scan
+            let _ = on_progress.send(progress);
+        });
+        find_compressible_files(paths, active_plugins, filter, &is_cancelled, &mut |p| {
+            throttle.report(p)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The work behind `scan_compressible_files`, with progress and
+/// cancellation passed in so it can be tested without a Tauri channel.
+/// Reports every file (unthrottled) and checks `is_cancelled` once per file.
+fn find_compressible_files(
+    paths: Vec<String>,
+    active_plugins: Vec<String>,
+    filter: Option<FilterConfig>,
+    is_cancelled: &dyn Fn() -> bool,
+    on_progress: &mut dyn FnMut(CompressScanProgress),
+) -> Result<serde_json::Value, String> {
+    use space_saver_core::scanner::DefaultFileScanner;
+    use std::ops::ControlFlow;
 
     // Get the global plugin manager
     let manager = space_saver_core::compress_plugins::global_plugin_manager();
@@ -317,18 +430,38 @@ pub async fn scan_compressible_files(
         }
     }
 
-    // Use the global scanner to scan all paths
+    // Walk all paths, reporting each file found (before filtering: the walk
+    // itself is what takes time on a large tree)
     let scanner = DefaultFileScanner::new();
     let mut all_files = Vec::new();
+    let mut files_found = 0u64;
+    let mut cancelled = false;
 
     for path_str in paths {
         let path = PathBuf::from(path_str);
-        let mut files = scanner.scan(&path).map_err(|e| e.to_string())?;
+        let files = scanner
+            .scan_with_callback(&path, |file| {
+                files_found += 1;
+                on_progress(CompressScanProgress::Discovering {
+                    files_found,
+                    current_path: file.path.to_string_lossy().into_owned(),
+                });
+                if is_cancelled() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        if is_cancelled() {
+            // Nothing has been checked yet: a cancelled walk yields no results
+            cancelled = true;
+            all_files.clear();
+            break;
+        }
 
         // Apply merged filters
-        files = merged_filter.apply(files);
-
-        all_files.extend(files);
+        all_files.extend(merged_filter.apply(files));
     }
 
     // Step 3: Try each active plugin (in order) on each file, collecting
@@ -337,8 +470,19 @@ pub async fn scan_compressible_files(
     let mut rejected_files = Vec::new();
 
     let skip_cache = SKIP_CACHE.read().map_err(|e| e.to_string())?;
+    let total = all_files.len() as u64;
 
-    for file_info in all_files {
+    for (checked, file_info) in all_files.into_iter().enumerate() {
+        if is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        on_progress(CompressScanProgress::Inspecting {
+            checked: checked as u64,
+            total,
+            current_path: file_info.path.to_string_lossy().into_owned(),
+        });
+
         let mut rejection_reasons = Vec::new();
         let mut accepted = None;
 
@@ -420,11 +564,20 @@ pub async fn scan_compressible_files(
                 }
             }
         }
+
+        if checked as u64 + 1 == total {
+            on_progress(CompressScanProgress::Inspecting {
+                checked: total,
+                total,
+                current_path: path_str,
+            });
+        }
     }
 
     Ok(serde_json::json!({
         "compressible": compressible_files,
         "rejected": rejected_files,
+        "cancelled": cancelled,
     }))
 }
 
@@ -645,12 +798,359 @@ mod tests {
     }
 
     /// Tests touching the shared SKIP_CACHE must not run concurrently
-    /// (clear_skip_cache would wipe another test's entries mid-flight).
+    /// (clear_skip_cache would wipe another test's entries mid-flight), and
+    /// neither may any test that runs scan_compressible_files while another
+    /// calls cancel_compress_scan (the cancel would stop the other scan).
     /// Async-aware so the guard may be held across await points.
     static CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// A progress channel that drops every message
+    fn no_progress() -> Channel<CompressScanProgress> {
+        Channel::new(|_| Ok(()))
+    }
+
+    /// Runs find_compressible_files directly, collecting every progress
+    /// update. `cancel_when` sees each update and returns true to cancel the
+    /// scan from that point on.
+    fn scan_collecting(
+        dir: &tempfile::TempDir,
+        active: &[&str],
+        cancel_when: impl Fn(&CompressScanProgress) -> bool,
+    ) -> (serde_json::Value, Vec<CompressScanProgress>) {
+        let cancelled = std::cell::Cell::new(false);
+        let mut updates = Vec::new();
+        let result = find_compressible_files(
+            paths_of(dir),
+            active.iter().map(|s| s.to_string()).collect(),
+            None,
+            &|| cancelled.get(),
+            &mut |p| {
+                if cancel_when(&p) {
+                    cancelled.set(true);
+                }
+                updates.push(p);
+            },
+        )
+        .unwrap();
+        (result, updates)
+    }
+
+    fn inspecting(checked: u64, total: u64, path: &str) -> CompressScanProgress {
+        CompressScanProgress::Inspecting {
+            checked,
+            total,
+            current_path: path.to_string(),
+        }
+    }
+
+    fn discovering(files_found: u64, path: &str) -> CompressScanProgress {
+        CompressScanProgress::Discovering {
+            files_found,
+            current_path: path.to_string(),
+        }
+    }
+
+    #[test]
+    fn progress_serializes_with_a_phase_tag() {
+        let json = serde_json::to_value(discovering(3, "/a.png")).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"phase": "discovering", "files_found": 3, "current_path": "/a.png"})
+        );
+        let json = serde_json::to_value(inspecting(1, 2, "/b.zip")).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "phase": "inspecting", "checked": 1, "total": 2, "current_path": "/b.zip"
+            })
+        );
+    }
+
+    #[test]
+    fn throttle_with_zero_interval_forwards_everything() {
+        let mut sent = Vec::new();
+        let mut throttle = ProgressThrottle::new(Duration::ZERO, |p| sent.push(p));
+        for i in 1..=5 {
+            throttle.report(discovering(i, "/x"));
+        }
+        assert_eq!(sent.len(), 5);
+    }
+
+    #[test]
+    fn throttle_keeps_first_phase_changes_and_final_update() {
+        let mut sent = Vec::new();
+        // An interval no test run will reach: only the forced updates pass
+        let mut throttle = ProgressThrottle::new(Duration::from_secs(3600), |p| sent.push(p));
+        throttle.report(discovering(1, "/a"));
+        throttle.report(discovering(2, "/b"));
+        throttle.report(discovering(3, "/c"));
+        throttle.report(inspecting(0, 3, "/a"));
+        throttle.report(inspecting(1, 3, "/b"));
+        throttle.report(inspecting(2, 3, "/c"));
+        throttle.report(inspecting(3, 3, "/c"));
+        assert_eq!(
+            sent,
+            vec![
+                discovering(1, "/a"),
+                inspecting(0, 3, "/a"),
+                inspecting(3, 3, "/c"),
+            ]
+        );
+    }
+
+    #[test]
+    fn throttle_forwards_again_once_the_interval_passes() {
+        let mut sent = Vec::new();
+        let mut throttle = ProgressThrottle::new(Duration::from_millis(200), |p| sent.push(p));
+        throttle.report(discovering(1, "/a"));
+        throttle.report(discovering(2, "/b")); // within the interval: dropped
+        std::thread::sleep(Duration::from_millis(250));
+        throttle.report(discovering(3, "/c"));
+        assert_eq!(sent, vec![discovering(1, "/a"), discovering(3, "/c")]);
+    }
+
+    #[test]
+    fn scan_reports_discovery_then_inspection_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        save_noise_png(&dir.path().join("a.png"), 16, 16);
+        save_noise_png(&dir.path().join("b.png"), 16, 16);
+        // Walked (counted while discovering) but filtered out before inspection
+        fs::write(dir.path().join("notes.txt"), b"hello").unwrap();
+
+        let (result, updates) = scan_collecting(&dir, &["WebP Converter"], |_| false);
+
+        assert_eq!(result["cancelled"], false);
+        assert_eq!(result["compressible"].as_array().unwrap().len(), 2);
+
+        let found: Vec<u64> = updates
+            .iter()
+            .filter_map(|p| match p {
+                CompressScanProgress::Discovering { files_found, .. } => Some(*files_found),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found, vec![1, 2, 3], "every walked file is counted");
+
+        let checked: Vec<(u64, u64)> = updates
+            .iter()
+            .filter_map(|p| match p {
+                CompressScanProgress::Inspecting { checked, total, .. } => Some((*checked, *total)),
+                _ => None,
+            })
+            .collect();
+        // Only the two candidates are inspected; the last update marks completion
+        assert_eq!(checked, vec![(0, 2), (1, 2), (2, 2)]);
+
+        // All discovery updates come before any inspection update
+        let first_inspect = updates
+            .iter()
+            .position(|p| matches!(p, CompressScanProgress::Inspecting { .. }))
+            .unwrap();
+        assert!(updates[first_inspect..]
+            .iter()
+            .all(|p| matches!(p, CompressScanProgress::Inspecting { .. })));
+    }
+
+    #[test]
+    fn scan_of_empty_dir_reports_no_progress_and_no_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let (result, updates) = scan_collecting(&dir, &["WebP Converter"], |_| false);
+        assert!(updates.is_empty());
+        assert_eq!(result["cancelled"], false);
+        assert!(result["compressible"].as_array().unwrap().is_empty());
+        assert!(result["rejected"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scan_of_missing_path_finds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let result = find_compressible_files(
+            vec![missing.to_string_lossy().to_string()],
+            vec!["WebP Converter".to_string()],
+            None,
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(result["cancelled"], false);
+        assert!(result["compressible"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scan_with_unknown_plugin_errors_before_any_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        save_noise_png(&dir.path().join("a.png"), 16, 16);
+        let mut updates = 0;
+        let result = find_compressible_files(
+            paths_of(&dir),
+            vec!["No Such Plugin".to_string()],
+            None,
+            &|| false,
+            &mut |_| updates += 1,
+        );
+        assert!(result.is_err());
+        assert_eq!(updates, 0);
+    }
+
+    #[test]
+    fn cancel_during_discovery_stops_the_walk_with_no_results() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            save_noise_png(&dir.path().join(format!("{i}.png")), 16, 16);
+        }
+
+        let (result, updates) = scan_collecting(&dir, &["WebP Converter"], |p| {
+            matches!(p, CompressScanProgress::Discovering { files_found: 2, .. })
+        });
+
+        assert_eq!(result["cancelled"], true);
+        assert!(result["compressible"].as_array().unwrap().is_empty());
+        assert!(result["rejected"].as_array().unwrap().is_empty());
+        // The walk stopped right at the cancel; nothing was inspected
+        assert_eq!(updates.len(), 2);
+        assert!(updates
+            .iter()
+            .all(|p| matches!(p, CompressScanProgress::Discovering { .. })));
+    }
+
+    #[test]
+    fn cancel_during_inspection_returns_files_checked_so_far() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..4 {
+            save_noise_png(&dir.path().join(format!("{i}.png")), 16, 16);
+        }
+
+        // Cancel while the second candidate is being checked: it still
+        // finishes, nothing after it starts
+        let (result, updates) = scan_collecting(&dir, &["WebP Converter"], |p| {
+            matches!(p, CompressScanProgress::Inspecting { checked: 1, .. })
+        });
+
+        assert_eq!(result["cancelled"], true);
+        assert_eq!(result["compressible"].as_array().unwrap().len(), 2);
+        let last = updates.last().unwrap();
+        assert!(
+            matches!(
+                last,
+                CompressScanProgress::Inspecting {
+                    checked: 1,
+                    total: 4,
+                    ..
+                }
+            ),
+            "no completion update after a cancel: {last:?}"
+        );
+    }
+
+    #[test]
+    fn cancel_during_the_last_file_lets_the_scan_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        save_noise_png(&dir.path().join("only.png"), 16, 16);
+
+        // The cancel lands while the only file is being checked: that file
+        // finishes and nothing is left to skip, so the scan is complete
+        let (result, _) = scan_collecting(&dir, &["WebP Converter"], |p| {
+            matches!(p, CompressScanProgress::Inspecting { checked: 0, .. })
+        });
+        assert_eq!(result["cancelled"], false);
+        assert_eq!(result["compressible"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn scan_command_streams_progress_over_the_channel() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        save_noise_png(&dir.path().join("a.png"), 16, 16);
+
+        let messages = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&messages);
+        let channel = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                sink.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&json).unwrap());
+            }
+            Ok(())
+        });
+
+        let result = scan_compressible_files(
+            paths_of(&dir),
+            vec!["WebP Converter".to_string()],
+            None,
+            channel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["cancelled"], false);
+
+        let messages = messages.lock().unwrap();
+        // First update and every phase change get through the throttle
+        assert_eq!(messages.first().unwrap()["phase"], "discovering");
+        let last = messages.last().unwrap();
+        assert_eq!(last["phase"], "inspecting");
+        assert_eq!(last["checked"], 1);
+        assert_eq!(last["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_command_does_not_affect_later_scans() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        save_noise_png(&dir.path().join("a.png"), 16, 16);
+
+        // Cancelling with no scan running is a no-op that succeeds
+        let before = COMPRESS_SCAN_GENERATION.load(Ordering::SeqCst);
+        cancel_compress_scan().await.unwrap();
+        assert_eq!(COMPRESS_SCAN_GENERATION.load(Ordering::SeqCst), before + 1);
+
+        // A scan started after the cancel runs to completion
+        let result = scan_compressible_files(
+            paths_of(&dir),
+            vec!["WebP Converter".to_string()],
+            None,
+            no_progress(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["cancelled"], false);
+        assert_eq!(result["compressible"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_command_stops_a_running_scan() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..3 {
+            save_noise_png(&dir.path().join(format!("{i}.png")), 16, 16);
+        }
+
+        // Cancel from inside the progress channel: the first update arrives
+        // while the scan is running, like a user pressing Cancel mid-scan
+        let cancelled_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled_once);
+        let channel = Channel::new(move |_| {
+            if !flag.swap(true, Ordering::SeqCst) {
+                COMPRESS_SCAN_GENERATION.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+
+        let result = scan_compressible_files(
+            paths_of(&dir),
+            vec!["WebP Converter".to_string()],
+            None,
+            channel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["cancelled"], true);
+        assert!(result["compressible"].as_array().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn scan_finds_compressible_and_rejected_files() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         save_noise_png(&dir.path().join("noise.png"), 64, 64);
         // A corrupt "ZIP" must land in rejected with a reason, not abort the scan
@@ -663,6 +1163,7 @@ mod tests {
                 "WebP Converter".to_string(),
             ],
             None,
+            no_progress(),
         )
         .await
         .unwrap();
@@ -686,9 +1187,15 @@ mod tests {
 
     #[tokio::test]
     async fn scan_rejects_unknown_plugin_name() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let result =
-            scan_compressible_files(paths_of(&dir), vec!["No Such Plugin".to_string()], None).await;
+        let result = scan_compressible_files(
+            paths_of(&dir),
+            vec!["No Such Plugin".to_string()],
+            None,
+            no_progress(),
+        )
+        .await;
         assert!(result.is_err());
     }
 
@@ -832,7 +1339,7 @@ mod tests {
         let active = vec!["WebP Converter".to_string()];
 
         // First scan: compressible
-        let result = scan_compressible_files(paths_of(&dir), active.clone(), None)
+        let result = scan_compressible_files(paths_of(&dir), active.clone(), None, no_progress())
             .await
             .unwrap();
         assert_eq!(result["compressible"].as_array().unwrap().len(), 1);
@@ -849,7 +1356,7 @@ mod tests {
         }
 
         // Second scan: excluded, with a cached-result rejection reason
-        let result = scan_compressible_files(paths_of(&dir), active.clone(), None)
+        let result = scan_compressible_files(paths_of(&dir), active.clone(), None, no_progress())
             .await
             .unwrap();
         assert_eq!(result["compressible"].as_array().unwrap().len(), 0);
@@ -862,7 +1369,7 @@ mod tests {
 
         // Touch the file (content change bumps size): cache entry no longer matches
         std::fs::write(&source, b"changed").unwrap();
-        let result = scan_compressible_files(paths_of(&dir), active.clone(), None)
+        let result = scan_compressible_files(paths_of(&dir), active.clone(), None, no_progress())
             .await
             .unwrap();
         // The png is no longer a valid image but it must not be cache-rejected;
@@ -898,10 +1405,14 @@ mod tests {
         let removed = clear_skip_cache().await.unwrap();
         assert!(removed >= 1);
 
-        let result =
-            scan_compressible_files(paths_of(&dir), vec!["WebP Converter".to_string()], None)
-                .await
-                .unwrap();
+        let result = scan_compressible_files(
+            paths_of(&dir),
+            vec!["WebP Converter".to_string()],
+            None,
+            no_progress(),
+        )
+        .await
+        .unwrap();
         assert_eq!(result["compressible"].as_array().unwrap().len(), 1);
     }
 

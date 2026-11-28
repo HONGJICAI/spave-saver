@@ -1,5 +1,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 use walkdir::WalkDir;
@@ -75,8 +76,15 @@ impl Default for DefaultFileScanner {
     }
 }
 
-impl FileScanner for DefaultFileScanner {
-    fn scan(&self, path: &Path) -> Result<Vec<FileInfo>> {
+impl DefaultFileScanner {
+    /// Like [`FileScanner::scan`], but calls `on_file` with each file as soon
+    /// as it is found, so a caller can report progress or stop early.
+    /// Returning `ControlFlow::Break(())` ends the walk; the files found up
+    /// to and including that one are returned.
+    pub fn scan_with_callback<F>(&self, path: &Path, mut on_file: F) -> Result<Vec<FileInfo>>
+    where
+        F: FnMut(&FileInfo) -> ControlFlow<()>,
+    {
         info!("Starting scan of: {}", path.display());
         let mut results = Vec::new();
 
@@ -107,18 +115,30 @@ impl FileScanner for DefaultFileScanner {
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
 
-                results.push(FileInfo {
+                let file = FileInfo {
                     path: entry.path().to_path_buf(),
                     size: metadata.len(),
                     modified,
                     file_type: Self::determine_file_type(entry.path()),
                     hash: None,
-                });
+                };
+                let flow = on_file(&file);
+                results.push(file);
+                if flow.is_break() {
+                    info!("Scan stopped early. Found {} files", results.len());
+                    return Ok(results);
+                }
             }
         }
 
         info!("Scan completed. Found {} files", results.len());
         Ok(results)
+    }
+}
+
+impl FileScanner for DefaultFileScanner {
+    fn scan(&self, path: &Path) -> Result<Vec<FileInfo>> {
+        self.scan_with_callback(path, |_| ControlFlow::Continue(()))
     }
 }
 
@@ -210,6 +230,96 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].path, file_path);
         assert_eq!(results[0].size, 12);
+    }
+
+    #[test]
+    fn test_scan_with_callback_reports_every_file() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("a.txt"), "a").unwrap();
+        fs::write(dir.path().join("sub").join("b.txt"), "b").unwrap();
+
+        let mut seen = Vec::new();
+        let results = DefaultFileScanner::new()
+            .scan_with_callback(dir.path(), |file| {
+                seen.push(file.path.clone());
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+
+        // Directories are walked but never reported
+        assert_eq!(seen.len(), 2);
+        let returned: Vec<_> = results.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(seen, returned);
+    }
+
+    #[test]
+    fn test_scan_with_callback_break_stops_the_walk() {
+        let dir = tempdir().unwrap();
+        for i in 0..5 {
+            fs::write(dir.path().join(format!("{i}.txt")), "x").unwrap();
+        }
+
+        let mut calls = 0;
+        let results = DefaultFileScanner::new()
+            .scan_with_callback(dir.path(), |_| {
+                calls += 1;
+                if calls == 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap();
+
+        // The file that triggered the break is kept; nothing after it is visited
+        assert_eq!(calls, 2);
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn test_scan_with_callback_break_on_first_file() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("only.txt"), "x").unwrap();
+        fs::write(dir.path().join("other.txt"), "x").unwrap();
+
+        let results = DefaultFileScanner::new()
+            .scan_with_callback(dir.path(), |_| ControlFlow::Break(()))
+            .unwrap();
+        assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn test_scan_with_callback_empty_dir_never_calls_back() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("empty-sub")).unwrap();
+
+        let mut calls = 0;
+        let results = DefaultFileScanner::new()
+            .scan_with_callback(dir.path(), |_| {
+                calls += 1;
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(calls, 0);
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn test_scan_with_callback_nonexistent_path_finds_nothing() {
+        // Same as scan(): unreadable entries are skipped, not reported as errors
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+
+        let mut calls = 0;
+        let results = DefaultFileScanner::new()
+            .scan_with_callback(&missing, |_| {
+                calls += 1;
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(calls, 0);
+        assert!(results.is_empty());
     }
 
     #[test]
