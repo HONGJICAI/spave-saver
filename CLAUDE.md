@@ -89,6 +89,7 @@ mock 数据本身的要求：
   - 路径含 `unsupported` → 压缩 failed（没有可用插件处理该文件，`error_code: unsupported_format`）
   - 路径含 `partial` → 压缩 compressed 但带 `warnings`（压缩包里部分图片无法转换、原样保留，演示部分成功）
   - 路径含 `empty-dir` → 各扫描类接口返回空结果（演示空状态 UI）
+  - 路径含 `slow-disk` → 压缩预扫描每步慢 10 倍（约 9 秒），用于演示扫描进度条和取消按钮（见 `app/src/mock/compressScan.ts`）
   - 新增状态时按同样模式扩展，并在 mock 代码注释里说明触发词
 - 压缩失败的 `error_code`（`CompressionErrorCode`，对应后端 `CompressionErrorKind::as_str()`）是粗粒度分类，而非对每种系统错误的精确穷举：`not_found` / `unsupported_format` / `corrupt_file` / `encode_failed` / `output_conflict` / `backup_failed` 是业务语义分类（在抛错的地方显式打标，见 `crates/core/src/compress_plugins.rs` 的 `CompressionError`），`permission_denied` / `io` 是兜底的系统级分类（由 `classify_error` 按 `std::io::ErrorKind` 归类），`unknown` 是完全无法识别时的兜底。新增失败场景时优先补一个有业务含义的分类，而不是让它落入 `unknown` 或泛化到 `io`。
 - 有状态的后端行为 mock 也要有状态：如 skip cache（`app/src/mock/skipCache.ts`）在 web 模式是真实的内存状态——压缩 skipped 会记录条目、下次扫描以 cached result 理由排除该文件、清除后恢复，完整复刻后端闭环

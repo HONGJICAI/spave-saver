@@ -3,7 +3,7 @@
  * Automatically detects Tauri or Web mode and routes to appropriate backend
  */
 
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, Channel } from "@tauri-apps/api/core";
 import type { ScanResult, DuplicateGroup, SimilarGroup, SimilarFile, MediaKind, StorageStats, FileInfo, EmptyScanResult, BrokenFile, BrokenCategory, FixExtensionResult, AppConfig, ScanConfig, HashAlgorithm, ToolStatus } from "../types";
 import type { FilterConfig } from "../stores/app";
 import { mockScanResult } from "../../mock/scan";
@@ -14,6 +14,7 @@ import { mockFindBroken, mockFixExtensions } from "../../mock/broken";
 import { mockStorageStats } from "../../mock/stats";
 import { mockPlugins, isKnownPlugin } from "../../mock/plugins";
 import { mockSkipCache } from "../../mock/skipCache";
+import { mockScanCompressibleFiles, mockCancelCompressScan } from "../../mock/compressScan";
 import { getMockConfig, setMockConfig, resetMockConfig } from "../../mock/config";
 import { mockDetectTools } from "../../mock/tools";
 
@@ -339,12 +340,28 @@ export interface RejectedFile {
 }
 
 /**
- * Scan result containing both compressible and rejected files
+ * Scan result containing both compressible and rejected files. When
+ * `cancelled` is true the scan was stopped early and both lists only cover
+ * the files checked before that (empty if it stopped while still walking).
  */
 export interface ScanCompressibleResult {
   compressible: CompressibleFile[];
   rejected: RejectedFile[];
+  cancelled: boolean;
 }
+
+/**
+ * Progress update streamed while scan_compressible_files runs (Rust
+ * `CompressScanProgress`, tagged by `phase`):
+ * - discovering: walking the scan paths; the total is not known yet, so
+ *   only the running count of files found is available
+ * - inspecting: the plugins are checking each candidate file (those left
+ *   after the extension filter); `checked` of `total` are done and
+ *   `current_path` is the one being checked (the last one once done)
+ */
+export type CompressScanProgress =
+  | { phase: "discovering"; files_found: number; current_path: string }
+  | { phase: "inspecting"; checked: number; total: number; current_path: string };
 
 /**
  * Status of an in-place compression:
@@ -438,176 +455,44 @@ export async function setPluginQuality(pluginName: string, quality: number): Pro
 }
 
 /**
- * Scan paths for compressible files
+ * Scan paths for compressible files. `onProgress` receives the backend's
+ * progress updates (rate-limited to about ten a second) while the scan
+ * runs. A scan stopped with cancelCompressScan resolves normally with
+ * `cancelled: true` and the files checked before it stopped.
  */
 export async function scanCompressibleFiles(
   paths: string[],
   activePlugins: string[],
-  filter?: FilterConfig
+  filter?: FilterConfig,
+  onProgress?: (progress: CompressScanProgress) => void
 ): Promise<ScanCompressibleResult> {
   if (isTauri) {
+    const channel = new Channel<CompressScanProgress>();
+    if (onProgress) {
+      channel.onmessage = onProgress;
+    }
     return await invoke<ScanCompressibleResult>("scan_compressible_files", {
       paths,
       activePlugins,
-      filter
+      filter,
+      onProgress: channel
     });
   } else {
-    // Mirrors the backend: unknown active plugin names abort the scan with
-    // the same plain-string error a real invoke() would reject with
-    for (const name of activePlugins) {
-      if (!isKnownPlugin(name)) {
-        return Promise.reject(`Active plugin not found: ${name}`);
-      }
-    }
+    // See src/mock/compressScan.ts for the progress/cancel simulation and
+    // its trigger words ("empty-dir", "slow-disk")
+    return mockScanCompressibleFiles(paths, activePlugins, onProgress);
+  }
+}
 
-    // Paths containing "empty-dir" contribute nothing, like the backend
-    // scanning an empty or nonexistent directory
-    if (!paths.some(p => !p.includes("empty-dir"))) {
-      return { compressible: [], rejected: [] };
-    }
-
-    // Mock scan results. "already-tiny", "locked", "corrupt", "unsupported",
-    // "partial" and "missing" are picked up by the compressFilesInPlace mock to demo
-    // the skipped/failed states in web mode. Several failure keywords appear
-    // more than once, and across more than one category, so a default
-    // scan-then-compress-all run actually shows a mixed Failed table (several
-    // categories, several items each) instead of a single lonely row —
-    // that's what makes the error_code breakdown/filter chips demo-able
-    // without hand-crafting a path list.
-    const compressible: CompressibleFile[] = [
-      {
-        path: "/path/to/image.png",
-        original_size: 1024000,
-        estimated_compressed_size: 716800,
-        estimated_savings: 307200,
-        plugin_name: "WebP Converter"
-      },
-      {
-        path: "/path/to/wallpaper.png",
-        original_size: 3145728,
-        estimated_compressed_size: 2202010,
-        estimated_savings: 943718,
-        plugin_name: "WebP Converter"
-      },
-      {
-        path: "/path/to/photos.zip",
-        original_size: 5120000,
-        estimated_compressed_size: 3686400,
-        estimated_savings: 1433600,
-        plugin_name: "Image ZIP to WebP ZIP"
-      },
-      {
-        path: "/path/to/comics/chapter-01-partial.cbz",
-        original_size: 8388608,
-        estimated_compressed_size: 6039797,
-        estimated_savings: 2348811,
-        plugin_name: "Image ZIP to WebP ZIP"
-      },
-      {
-        path: "/path/to/already-tiny.png",
-        original_size: 98304,
-        estimated_compressed_size: 72744,
-        estimated_savings: 25560,
-        plugin_name: "WebP Converter"
-      },
-      {
-        path: "/path/to/locked.png",
-        original_size: 512000,
-        estimated_compressed_size: 358400,
-        estimated_savings: 153600,
-        plugin_name: "WebP Converter"
-      },
-      {
-        path: "/path/to/locked-config.png",
-        original_size: 460800,
-        estimated_compressed_size: 322560,
-        estimated_savings: 138240,
-        plugin_name: "WebP Converter"
-      },
-      {
-        path: "/path/to/corrupt-photo.png",
-        original_size: 204800,
-        estimated_compressed_size: 143360,
-        estimated_savings: 61440,
-        plugin_name: "WebP Converter"
-      },
-      {
-        path: "/path/to/corrupt-scan.png",
-        original_size: 307200,
-        estimated_compressed_size: 215040,
-        estimated_savings: 92160,
-        plugin_name: "WebP Converter"
-      },
-      {
-        path: "/path/to/unsupported-legacy.png",
-        original_size: 655360,
-        estimated_compressed_size: 458752,
-        estimated_savings: 196608,
-        plugin_name: "WebP Converter"
-      },
-      {
-        path: "/path/to/unsupported-format.png",
-        original_size: 819200,
-        estimated_compressed_size: 573440,
-        estimated_savings: 245760,
-        plugin_name: "WebP Converter"
-      },
-      {
-        path: "/path/to/missing-file.png",
-        original_size: 409600,
-        estimated_compressed_size: 286720,
-        estimated_savings: 122880,
-        plugin_name: "WebP Converter"
-      }
-    ];
-    const rejected: RejectedFile[] = [
-      {
-        path: "/path/to/document.pdf",
-        size: 2048000,
-        extension: "pdf",
-        rejection_reasons: [
-          {
-            plugin_name: "WebP Converter",
-            reason: "File extension not supported"
-          }
-        ]
-      },
-      {
-        path: "/path/to/private/scans-encrypted.zip",
-        size: 3145728,
-        extension: "zip",
-        rejection_reasons: [
-          {
-            plugin_name: "Image ZIP to WebP ZIP",
-            reason: "ZIP archive contains encrypted entries"
-          }
-        ]
-      }
-    ];
-
-    // Files remembered as "no size reduction" (recorded by the
-    // compressFilesInPlace mock when a file skips) are excluded from
-    // compressible and surfaced as rejections, like the backend skip cache
-    const remaining: CompressibleFile[] = [];
-    for (const file of compressible) {
-      if (mockSkipCache.has(file.path)) {
-        rejected.push({
-          path: file.path,
-          size: file.original_size,
-          extension: file.path.split(".").pop() ?? "",
-          rejection_reasons: [
-            {
-              plugin_name: file.plugin_name,
-              reason:
-                "Previously produced no size reduction at quality 85 (cached result; file unchanged)"
-            }
-          ]
-        });
-      } else {
-        remaining.push(file);
-      }
-    }
-    return { compressible: remaining, rejected };
+/**
+ * Stop every compressible-files scan in progress. The stopped scan's
+ * promise resolves with `cancelled: true`; a no-op when none is running.
+ */
+export async function cancelCompressScan(): Promise<void> {
+  if (isTauri) {
+    await invoke("cancel_compress_scan");
+  } else {
+    mockCancelCompressScan();
   }
 }
 

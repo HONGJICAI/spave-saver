@@ -1,15 +1,21 @@
 <script lang="ts">
-  import type { CompressibleFile, RejectedFile } from "$lib/api";
+  import type { CompressibleFile, CompressScanProgress, RejectedFile } from "$lib/api";
   import { formatSize } from "$lib/utils/format";
   import FileListItem from "./FileListItem.svelte";
+  import ScanProgress from "./ScanProgress.svelte";
 
   type Props = {
     compressibleFiles: CompressibleFile[];
     rejectedFiles: RejectedFile[];
     selectedFiles: Set<string>;
     scanning: boolean;
+    scanProgress: CompressScanProgress | null;
+    cancellingScan: boolean;
+    /** The last scan was cancelled: the lists only cover what it checked */
+    scanCancelled: boolean;
     scanPaths: string[];
     onScan: () => void;
+    onCancelScan: () => void;
     onToggleFile: (path: string) => void;
     onToggleAll: () => void;
     onNext: () => void;
@@ -20,8 +26,12 @@
     rejectedFiles, 
     selectedFiles, 
     scanning, 
+    scanProgress,
+    cancellingScan,
+    scanCancelled,
     scanPaths,
     onScan,
+    onCancelScan,
     onToggleFile,
     onToggleAll,
     onNext 
@@ -56,9 +66,16 @@
 </script>
 
 <div class="bg-white rounded-lg shadow p-6">
-  {#if compressibleFiles.length === 0}
+  {#if scanning}
+    <ScanProgress progress={scanProgress} cancelling={cancellingScan} onCancel={onCancelScan} />
+  {:else if compressibleFiles.length === 0}
     <!-- Initial Scan Prompt -->
     <div class="text-center py-16">
+      {#if scanCancelled}
+        <p class="mb-6 mx-auto max-w-md text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded px-3 py-2">
+          Scan cancelled before any compressible file was found.
+        </p>
+      {/if}
       <svg class="w-20 h-20 mx-auto mb-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path>
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
@@ -73,21 +90,13 @@
       </p>
       <button 
         onclick={onScan} 
-        disabled={scanning || scanPaths.length === 0} 
+        disabled={scanPaths.length === 0} 
         class="px-6 py-3 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-base font-medium inline-flex items-center gap-2"
       >
-        {#if scanning}
-          <svg class="animate-spin h-5 w-5" fill="none" viewBox="0 0 24 24">
-            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-          </svg>
-          Scanning...
-        {:else}
-          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
-          </svg>
-          Scan for Files
-        {/if}
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
+        </svg>
+        Scan for Files
       </button>
     </div>
   {:else}
@@ -97,10 +106,9 @@
       <div class="flex items-center gap-3">
         <button 
           onclick={onScan} 
-          disabled={scanning} 
-          class="px-3 py-2 text-green-600 border border-green-600 rounded hover:bg-green-50 disabled:opacity-50 text-sm font-medium"
+          class="px-3 py-2 text-green-600 border border-green-600 rounded hover:bg-green-50 text-sm font-medium"
         >
-          {scanning ? 'Scanning...' : 'Rescan'}
+          Rescan
         </button>
         <button 
           onclick={onNext} 
@@ -112,6 +120,12 @@
       </div>
     </div>
   
+    {#if scanCancelled}
+      <div class="mb-4 p-3 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded">
+        Scan was cancelled: only the files checked before it stopped are listed. Rescan to check everything.
+      </div>
+    {/if}
+
     <div class="mb-4 p-3 bg-blue-50 border border-blue-200 rounded">
       <div class="flex items-center justify-between">
         <div class="grid grid-cols-2 gap-4 text-sm flex-1">
